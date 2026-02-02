@@ -1,0 +1,105 @@
+pipeline {
+  agent any
+
+  environment {
+    IMAGE_NAME = "cicd-pipeline-demo"
+    TAG = "${env.GIT_COMMIT[0..6]}"
+    NEXUS_REGISTRY = credentials('nexus-docker-registry') // could store as secret text
+    NEXUS_USER = credentials('nexus-user')
+    NEXUS_PASS = credentials('nexus-pass')
+    SONAR_TOKEN = credentials('sonar-token')
+    SONAR_HOST = credentials('sonar-host-url')
+    SLACK_WEBHOOK = credentials('slack-webhook')
+    DEPLOY_HOST = credentials('deploy-host')
+    DEPLOY_USER = credentials('deploy-user')
+    DEPLOY_KEY  = credentials('deploy-ssh-key')
+  }
+
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+
+    stage('Build & Test') {
+      steps {
+        sh '''
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install -r app/requirements.txt
+          pytest -q
+        '''
+      }
+    }
+
+    stage('SonarQube Scan') {
+      steps {
+        sh '''
+          curl -sSLo sonar-scanner.zip https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-5.0.1.3006-linux.zip
+          unzip -q sonar-scanner.zip
+          ./sonar-scanner-*/bin/sonar-scanner \
+            -Dsonar.host.url="$SONAR_HOST" \
+            -Dsonar.login="$SONAR_TOKEN"
+        '''
+      }
+    }
+
+    stage('Docker Build') {
+      steps {
+        sh """
+          docker build -t ${NEXUS_REGISTRY}/${IMAGE_NAME}:${TAG} .
+        """
+      }
+    }
+
+    stage('Push to Nexus') {
+      steps {
+        sh """
+          echo ${NEXUS_PASS} | docker login ${NEXUS_REGISTRY} -u ${NEXUS_USER} --password-stdin
+          docker push ${NEXUS_REGISTRY}/${IMAGE_NAME}:${TAG}
+        """
+      }
+    }
+
+    stage('Deploy') {
+      steps {
+        sh """
+          mkdir -p ~/.ssh
+          echo "${DEPLOY_KEY}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+
+          ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${DEPLOY_HOST} '
+            mkdir -p ~/cicd-demo && cd ~/cicd-demo
+            cat > docker-compose.yml <<YAML
+            version: "3.8"
+            services:
+              cicd-demo:
+                image: ${NEXUS_REGISTRY}/${IMAGE_NAME}:${TAG}
+                container_name: cicd-demo
+                ports:
+                  - "8080:8080"
+                restart: always
+            YAML
+            docker compose up -d
+          '
+        """
+      }
+    }
+  }
+
+  post {
+    success {
+      sh """
+        curl -X POST -H 'Content-type: application/json' \
+          --data '{"text":"✅ Jenkins Pipeline Success: ${IMAGE_NAME}:${TAG} deployed"}' \
+          ${SLACK_WEBHOOK}
+      """
+    }
+    failure {
+      sh """
+        curl -X POST -H 'Content-type: application/json' \
+          --data '{"text":"❌ Jenkins Pipeline Failed: ${JOB_NAME} #${BUILD_NUMBER}"}' \
+          ${SLACK_WEBHOOK}
+      """
+    }
+  }
+}

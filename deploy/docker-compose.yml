@@ -1,0 +1,8 @@
+version: "3.8"
+services:
+  cicd-demo:
+    image: ${IMAGE}
+    container_name: cicd-demo
+    ports:
+      - "8081:8081"
+    restart: always
